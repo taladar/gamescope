@@ -12,6 +12,7 @@
 #include "Utils/TempFiles.h"
 
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <csignal>
@@ -109,6 +110,11 @@ static bool IsGamescopeToplevel( wl_surface *pSurface ) {
 
 #define WAYLAND_NULL() []<typename... Args> ( void *pData, Args... args ) { }
 #define WAYLAND_USERDATA_TO_THIS(type, name) []<typename... Args> ( void *pData, Args... args ) { type *pThing = (type *)pData; pThing->name( std::forward<Args>(args)... ); }
+
+// Same as above, but for listeners whose userdata is a per-seat struct rather than the
+// owning object. Passes the seat through as the first argument so the handler knows which
+// of the host's seats the event came from.
+#define WAYLAND_SEAT_USERDATA_TO_THIS(seattype, type, name) []<typename... Args> ( void *pData, Args... args ) { seattype *pWlSeat = (seattype *)pData; ((type *)pWlSeat->pOwner)->name( pWlSeat, std::forward<Args>(args)... ); }
 
 // Libdecor puts its userdata ptr at the end... how fun! I shouldn't have spent so long writing this total atrocity to mankind.
 #define LIBDECOR_USERDATA_TO_THIS(type, name) []<typename... Args> ( Args... args ) { type *pThing = (type *)std::get<sizeof...(Args)-1>(std::forward_as_tuple(args...)); CallWithAllButLast([&]<typename... Args2>(Args2... args2){ pThing->name(std::forward<Args2>(args2)...); }, std::forward<Args>(args)...); }
@@ -516,6 +522,108 @@ namespace gamescope
         .release = WAYLAND_USERDATA_TO_THIS( CWaylandFb, Wayland_Buffer_Release ),
     };
 
+    // Per-seat state.
+    //
+    // A Wayland host can advertise more than one wl_seat (eg. niri's keyboard-only
+    // injector seat, which exists to deliver synthetic keys to unfocused windows). We used
+    // to bind every seat into a single m_pSeat member -- last one winning -- and then
+    // create the pointer/keyboard from that member rather than from the seat whose
+    // capabilities event we were actually handling. That silently left us with input
+    // objects on the wrong seat, and no usable input at all.
+    //
+    // Instead, consume *every* seat and merge them. That matches what gamescope does
+    // internally anyway: there is exactly one internal wlr_seat ("seat0", wlserver.cpp)
+    // and all input funnels into it, with multiple physical keyboards already flattened
+    // into a single wlr_keyboard_group.
+    //
+    // These are held in a vector of unique_ptrs rather than a vector of values because
+    // they are handed to wl_*_add_listener as userdata: reallocating a vector of values
+    // would leave libwayland holding dangling pointers.
+
+    struct WaylandBackendSeat
+    {
+        class CWaylandBackend *pOwner = nullptr;
+
+        wl_seat    *pSeat       = nullptr;
+        uint32_t    uGlobalName = 0;
+        std::string sName;
+        uint32_t    uCaps       = 0;
+
+        wl_keyboard *pKeyboard = nullptr;
+        wl_pointer  *pPointer  = nullptr;
+
+        uint32_t uPointerEnterSerial  = 0;
+        bool     bMouseEntered        = false;
+        uint32_t uKeyboardEnterSerial = 0;
+        bool     bKeyboardEntered     = false;
+
+        zwp_locked_pointer_v1   *pLockedPointer   = nullptr;
+        zwp_relative_pointer_v1 *pRelativePointer = nullptr;
+        wl_surface              *pLockedSurface   = nullptr;
+        bool                     bPointerLocked   = false;
+
+        // Cursor surfaces are per-seat: a single wl_surface cannot sanely be the cursor
+        // for two different wl_pointers at once. CursorInfoToSurface creates a fresh
+        // surface per call, so this costs one surface per pointer-capable seat.
+        wl_surface *pCursorSurface        = nullptr;
+        wl_surface *pDefaultCursorSurface = nullptr;
+    };
+
+    struct WaylandTouchPoint
+    {
+        // Touch ids are only unique within one host seat, but all seats end up on the one
+        // internal wlr_seat, so this is the id we use there.
+        int32_t nInternalId = 0;
+
+        WaylandPlaneState planeState;
+    };
+
+    struct WaylandInputSeat
+    {
+        class CWaylandInputThread *pOwner = nullptr;
+
+        wl_seat    *pSeat       = nullptr;
+        uint32_t    uGlobalName = 0;
+        std::string sName;
+        uint32_t    uCaps       = 0;
+
+        wl_keyboard *pKeyboard = nullptr;
+        wl_pointer  *pPointer  = nullptr;
+        wl_touch    *pTouch    = nullptr;
+
+        uint32_t uPointerEnterSerial = 0;
+        bool     bMouseEntered       = false;
+        bool     bKeyboardEntered    = false;
+
+        wl_surface *pCurrentCursorSurface = nullptr;
+
+        // Each seat hands out its own keymap and tracks its own modifier state.
+        xkb_keymap *pXkbKeymap    = nullptr;
+        uint32_t    uKeyModifiers = 0;
+        uint32_t    uModMask[ GAMESCOPE_WAYLAND_MOD_COUNT ]{};
+
+        // What we last heard from the host, for merging in ForwardModifiers.
+        uint32_t uModsDepressed = 0;
+        uint32_t uModsLatched   = 0;
+        uint32_t uModsLocked    = 0;
+
+        // wl_pointer.frame batching is strictly per-pointer, so these cannot be shared.
+        double   flScrollAccum[2] = { 0.0, 0.0 };
+        uint32_t uAxisSource      = WL_POINTER_AXIS_SOURCE_WHEEL;
+
+        std::optional<wl_fixed_t> ofPendingCursorX;
+        std::optional<wl_fixed_t> ofPendingCursorY;
+
+        // Written by the main thread (SetRelativePointer), read by the input thread.
+        std::atomic<std::shared_ptr<zwp_relative_pointer_v1>> pRelativePointer = nullptr;
+
+        std::unordered_set<uint32_t> uScancodesHeld;
+        std::unordered_set<uint32_t> uScancodesConsumed;
+
+        // Keyed by the host's touch id.
+        std::unordered_map<int32_t, WaylandTouchPoint> TouchPoints;
+    };
+
     class CWaylandInputThread
     {
     public:
@@ -538,9 +646,23 @@ namespace gamescope
 
     private:
 
-        void HandleKey( uint32_t uKey, bool bPressed );
+        void HandleKey( WaylandInputSeat *pWlSeat, uint32_t uKey, bool bPressed );
         void RunHotkey( uint32_t uKey );
-        void ReleaseHeldKeys();
+        void ReleaseHeldKeys( WaylandInputSeat *pWlSeat );
+        void ForwardModifiers();
+        int32_t AllocateTouchId( int32_t nPreferredId ) const;
+
+        // Is *any* host seat's keyboard focused on one of our toplevels?
+        //
+        // The keyboard-focus gates below ask "is the gamescope window focused", which is
+        // an aggregate question. Gating pointer input on the originating seat's own
+        // keyboard would permanently disable the pointer on a host that legitimately
+        // splits keyboard and pointer across separate seats.
+        bool AnyKeyboardEntered() const;
+
+        WaylandInputSeat *CreateSeat( uint32_t uGlobalName, uint32_t uVersion );
+        void DestroySeat( WaylandInputSeat *pWlSeat );
+        void UpdateSeatRelativePointer( WaylandInputSeat *pWlSeat );
 
         CWaylandBackend *m_pBackend = nullptr;
 
@@ -549,121 +671,107 @@ namespace gamescope
         std::thread m_Thread;
         std::atomic<bool> m_bInitted = { false };
 
-        uint32_t m_uPointerEnterSerial = 0;
-        bool m_bMouseEntered = false;
-        bool m_bKeyboardEntered = false;
-
         wl_event_queue *m_pQueue = nullptr;
         std::shared_ptr<wl_display> m_pDisplayWrapper;
 
-        wl_seat *m_pSeat = nullptr;
-        wl_keyboard *m_pKeyboard = nullptr;
-        wl_pointer *m_pPointer = nullptr;
-        wl_touch *m_pTouch = nullptr;
+        wl_registry *m_pRegistry = nullptr;
         zwp_relative_pointer_manager_v1 *m_pRelativePointerManager = nullptr;
+
+        // Guards m_Seats and m_bRelativePointerWanted. Seats are enumerated on the main
+        // thread during Init() and hot-plugged on the input thread afterwards, while
+        // SetRelativePointer() walks the list from the main thread.
+        std::mutex m_SeatsMutex;
+        std::vector<std::unique_ptr<WaylandInputSeat>> m_Seats;
+        bool m_bRelativePointerWanted = false;
 
         uint32_t m_uFakeTimestamp = 0;
 
+        // Layouts cannot be merged like modifiers can, so the last seat to report one wins.
+        uint32_t m_uKeyGroup = 0;
+
         xkb_context *m_pXkbContext = nullptr;
-        xkb_keymap *m_pXkbKeymap = nullptr;
-
-        uint32_t m_uKeyModifiers = 0;
-        uint32_t m_uModMask[ GAMESCOPE_WAYLAND_MOD_COUNT ];
-
-        double m_flScrollAccum[2] = { 0.0, 0.0 };
-        uint32_t m_uAxisSource = WL_POINTER_AXIS_SOURCE_WHEEL;
-
-		wl_surface *m_pCurrentCursorSurface = nullptr;
-
-        std::optional<wl_fixed_t> m_ofPendingCursorX;
-        std::optional<wl_fixed_t> m_ofPendingCursorY;
-
-        std::atomic<std::shared_ptr<zwp_relative_pointer_v1>> m_pRelativePointer = nullptr;
-        std::unordered_set<uint32_t> m_uScancodesHeld;
-        std::unordered_set<uint32_t> m_uScancodesConsumed;
-
-        std::unordered_map<int32_t, WaylandPlaneState> m_TouchPlaneStates;
 
         void Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion );
+        void Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName );
         static const wl_registry_listener s_RegistryListener;
 
-        void Wayland_Seat_Capabilities( wl_seat *pSeat, uint32_t uCapabilities );
-        void Wayland_Seat_Name( wl_seat *pSeat, const char *pName );
+        void Wayland_Seat_Capabilities( WaylandInputSeat *pWlSeat, wl_seat *pSeat, uint32_t uCapabilities );
+        void Wayland_Seat_Name( WaylandInputSeat *pWlSeat, wl_seat *pSeat, const char *pName );
         static const wl_seat_listener s_SeatListener;
 
-        void Wayland_Pointer_Enter( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
-        void Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface );
-        void Wayland_Pointer_Motion( wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
-        void Wayland_Pointer_Button( wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState );
-        void Wayland_Pointer_Axis( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue );
-        void Wayland_Pointer_Axis_Source( wl_pointer *pPointer, uint32_t uAxisSource );
-        void Wayland_Pointer_Axis_Stop( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis );
-        void Wayland_Pointer_Axis_Discrete( wl_pointer *pPointer, uint32_t uAxis, int32_t nDiscrete );
-        void Wayland_Pointer_Axis_Value120( wl_pointer *pPointer, uint32_t uAxis, int32_t nValue120 );
-        void Wayland_Pointer_Frame( wl_pointer *pPointer );
+        void Wayland_Pointer_Enter( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
+        void Wayland_Pointer_Leave( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface );
+        void Wayland_Pointer_Motion( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
+        void Wayland_Pointer_Button( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState );
+        void Wayland_Pointer_Axis( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue );
+        void Wayland_Pointer_Axis_Source( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uAxisSource );
+        void Wayland_Pointer_Axis_Stop( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis );
+        void Wayland_Pointer_Axis_Discrete( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uAxis, int32_t nDiscrete );
+        void Wayland_Pointer_Axis_Value120( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uAxis, int32_t nValue120 );
+        void Wayland_Pointer_Frame( WaylandInputSeat *pWlSeat, wl_pointer *pPointer );
         static const wl_pointer_listener s_PointerListener;
 
-        void Wayland_Keyboard_Keymap( wl_keyboard *pKeyboard, uint32_t uFormat, int32_t nFd, uint32_t uSize );
-        void Wayland_Keyboard_Enter( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys );
-        void Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface );
-        void Wayland_Keyboard_Key( wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uTime, uint32_t uKey, uint32_t uState );
-        void Wayland_Keyboard_Modifiers( wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uModsDepressed, uint32_t uModsLatched, uint32_t uModsLocked, uint32_t uGroup );
-        void Wayland_Keyboard_RepeatInfo( wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay );
+        void Wayland_Keyboard_Keymap( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uFormat, int32_t nFd, uint32_t uSize );
+        void Wayland_Keyboard_Enter( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys );
+        void Wayland_Keyboard_Leave( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface );
+        void Wayland_Keyboard_Key( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uTime, uint32_t uKey, uint32_t uState );
+        void Wayland_Keyboard_Modifiers( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uModsDepressed, uint32_t uModsLatched, uint32_t uModsLocked, uint32_t uGroup );
+        void Wayland_Keyboard_RepeatInfo( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay );
         static const wl_keyboard_listener s_KeyboardListener;
 
-	    void Wayland_RelativePointer_RelativeMotion( zwp_relative_pointer_v1 *pRelativePointer, uint32_t uTimeHi, uint32_t uTimeLo, wl_fixed_t fDx, wl_fixed_t fDy, wl_fixed_t fDxUnaccel, wl_fixed_t fDyUnaccel );
+	    void Wayland_RelativePointer_RelativeMotion( WaylandInputSeat *pWlSeat, zwp_relative_pointer_v1 *pRelativePointer, uint32_t uTimeHi, uint32_t uTimeLo, wl_fixed_t fDx, wl_fixed_t fDy, wl_fixed_t fDxUnaccel, wl_fixed_t fDyUnaccel );
         static const zwp_relative_pointer_v1_listener s_RelativePointerListener;
 
-        void Wayland_Touch_Down( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
-        void Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId );
-        void Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
-        void Wayland_Touch_Frame( wl_touch *pTouch );
-        void Wayland_Touch_Cancel( wl_touch *pTouch );
+        void Wayland_Touch_Down( WaylandInputSeat *pWlSeat, wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
+        void Wayland_Touch_Up( WaylandInputSeat *pWlSeat, wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId );
+        void Wayland_Touch_Motion( WaylandInputSeat *pWlSeat, wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
+        void Wayland_Touch_Frame( WaylandInputSeat *pWlSeat, wl_touch *pTouch );
+        void Wayland_Touch_Cancel( WaylandInputSeat *pWlSeat, wl_touch *pTouch );
         static const wl_touch_listener s_TouchListener;
     };
     const wl_registry_listener CWaylandInputThread::s_RegistryListener =
     {
         .global        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Registry_Global ),
-        .global_remove = WAYLAND_NULL(),
+        .global_remove = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Registry_GlobalRemove ),
     };
     const wl_seat_listener CWaylandInputThread::s_SeatListener =
     {
-        .capabilities = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Seat_Capabilities ),
-        .name         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Seat_Name ),
+        .capabilities = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Seat_Capabilities ),
+        .name         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Seat_Name ),
     };
     const wl_pointer_listener CWaylandInputThread::s_PointerListener =
     {
-        .enter         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Enter ),
-        .leave         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Leave ),
-        .motion        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Motion ),
-        .button        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Button ),
-        .axis          = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Axis ),
-        .frame         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Frame ),
-        .axis_source   = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Axis_Source ),
-        .axis_stop     = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Axis_Stop ),
-        .axis_discrete = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Axis_Discrete ),
-        .axis_value120 = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Pointer_Axis_Value120 ),
+        .enter         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Enter ),
+        .leave         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Leave ),
+        .motion        = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Motion ),
+        .button        = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Button ),
+        .axis          = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Axis ),
+        .frame         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Frame ),
+        .axis_source   = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Axis_Source ),
+        .axis_stop     = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Axis_Stop ),
+        .axis_discrete = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Axis_Discrete ),
+        .axis_value120 = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Pointer_Axis_Value120 ),
     };
     const wl_keyboard_listener CWaylandInputThread::s_KeyboardListener =
     {
-        .keymap        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Keymap ),
-        .enter         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Enter ),
-        .leave         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Leave ),
-        .key           = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Key ),
-        .modifiers     = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Modifiers ),
-        .repeat_info   = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_RepeatInfo ),
+        .keymap        = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Keyboard_Keymap ),
+        .enter         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Keyboard_Enter ),
+        .leave         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Keyboard_Leave ),
+        .key           = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Keyboard_Key ),
+        .modifiers     = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Keyboard_Modifiers ),
+        .repeat_info   = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Keyboard_RepeatInfo ),
     };
     const zwp_relative_pointer_v1_listener CWaylandInputThread::s_RelativePointerListener =
     {
-        .relative_motion = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_RelativePointer_RelativeMotion ),
+        .relative_motion = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_RelativePointer_RelativeMotion ),
     };
     const wl_touch_listener CWaylandInputThread::s_TouchListener =
     {
-        .down        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Down ),
-        .up          = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Up ),
-        .motion      = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Motion ),
-        .frame       = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Frame ),
-        .cancel      = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Cancel ),
+        .down        = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Touch_Down ),
+        .up          = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Touch_Up ),
+        .motion      = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Touch_Motion ),
+        .frame       = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Touch_Frame ),
+        .cancel      = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandInputSeat, CWaylandInputThread, Wayland_Touch_Cancel ),
         .shape       = WAYLAND_NULL(),
         .orientation = WAYLAND_NULL(),
     };
@@ -725,6 +833,16 @@ namespace gamescope
         void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info );
         void SetRelativeMouseMode( wl_surface *pSurface, bool bRelative );
         void UpdateCursor();
+        void UpdateSeatCursor( WaylandBackendSeat *pWlSeat );
+
+        // Is *any* host seat's keyboard focused on one of our toplevels? See the comment
+        // on CWaylandInputThread::AnyKeyboardEntered.
+        bool AnyKeyboardEntered() const;
+
+        WaylandBackendSeat *CreateSeat( uint32_t uGlobalName, uint32_t uVersion );
+        void DestroySeat( WaylandBackendSeat *pWlSeat );
+        void UpdateSelectionSeat();
+        void RecomputePointerLocked();
 
         friend CWaylandConnector;
         friend CWaylandPlane;
@@ -770,6 +888,7 @@ namespace gamescope
     private:
 
         void Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion );
+        void Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName );
         static const wl_registry_listener s_RegistryListener;
 
         void Wayland_Modifier( zwp_linux_dmabuf_v1 *pDmabuf, uint32_t uFormat, uint32_t uModifierHi, uint32_t uModifierLo );
@@ -782,19 +901,20 @@ namespace gamescope
         void Wayland_Output_Description( wl_output *pOutput, const char *pDescription );
         static const wl_output_listener s_OutputListener;
 
-        void Wayland_Seat_Capabilities( wl_seat *pSeat, uint32_t uCapabilities );
+        void Wayland_Seat_Capabilities( WaylandBackendSeat *pWlSeat, wl_seat *pSeat, uint32_t uCapabilities );
+        void Wayland_Seat_Name( WaylandBackendSeat *pWlSeat, wl_seat *pSeat, const char *pName );
         static const wl_seat_listener s_SeatListener;
 
-        void Wayland_Pointer_Enter( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
-        void Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface );
+        void Wayland_Pointer_Enter( WaylandBackendSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
+        void Wayland_Pointer_Leave( WaylandBackendSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface );
         static const wl_pointer_listener s_PointerListener;
 
-        void Wayland_Keyboard_Enter( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys );
-        void Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface );
+        void Wayland_Keyboard_Enter( WaylandBackendSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys );
+        void Wayland_Keyboard_Leave( WaylandBackendSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface );
         static const wl_keyboard_listener s_KeyboardListener;
 
-		void Wayland_LockedPointer_Locked( zwp_locked_pointer_v1 *pLockedPointer );
-		void Wayland_LockedPointer_Unlocked( zwp_locked_pointer_v1 *pLockedPointer );
+		void Wayland_LockedPointer_Locked( WaylandBackendSeat *pWlSeat, zwp_locked_pointer_v1 *pLockedPointer );
+		void Wayland_LockedPointer_Unlocked( WaylandBackendSeat *pWlSeat, zwp_locked_pointer_v1 *pLockedPointer );
 		static const zwp_locked_pointer_v1_listener s_LockedPointerListener;
 
         void Wayland_WPColorManager_SupportedIntent( wp_color_manager_v1 *pWPColorManager, uint32_t uRenderIntent );
@@ -862,33 +982,29 @@ namespace gamescope
 
         libdecor *m_pLibDecor = nullptr;
 
-        wl_seat *m_pSeat = nullptr;
-        wl_keyboard *m_pKeyboard = nullptr;
-        wl_pointer *m_pPointer = nullptr;
-        wl_touch *m_pTouch = nullptr;
-        zwp_locked_pointer_v1 *m_pLockedPointer = nullptr;
-		bool m_bPointerLocked = false;
-        wl_surface *m_pLockedSurface = nullptr;
-        zwp_relative_pointer_v1 *m_pRelativePointer = nullptr;
+        wl_registry *m_pRegistry = nullptr;
+
+        std::vector<std::unique_ptr<WaylandBackendSeat>> m_Seats;
+
+        // The seat we hand the clipboard/primary-selection devices to. Selections are
+        // per-seat by protocol and merging several of them is meaningless, so we pick one:
+        // the first seat with both pointer and keyboard, else the first with a keyboard.
+        WaylandBackendSeat *m_pSelectionSeat = nullptr;
+
+        // "Is any seat's pointer locked?". Read by the input thread, hence atomic.
+        std::atomic<bool> m_bPointerLocked = { false };
 
         bool m_bCanUseModifiers = false;
         std::unordered_map<uint32_t, std::vector<uint64_t>> m_FormatModifiers;
         std::unordered_map<uint32_t, wl_buffer *> m_ImportedFbs;
 
-        uint32_t m_uPointerEnterSerial = 0;
-        bool m_bMouseEntered = false;
-        uint32_t m_uKeyboardEnterSerial = 0;
-        bool m_bKeyboardEntered = false;
-
         std::shared_ptr<INestedHints::CursorInfo> m_pCursorInfo;
-        wl_surface *m_pCursorSurface = nullptr;
         std::shared_ptr<INestedHints::CursorInfo> m_pDefaultCursorInfo;
-        wl_surface *m_pDefaultCursorSurface = nullptr;
     };
     const wl_registry_listener CWaylandBackend::s_RegistryListener =
     {
         .global        = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Registry_Global ),
-        .global_remove = WAYLAND_NULL(),
+        .global_remove = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Registry_GlobalRemove ),
     };
     const wl_output_listener CWaylandBackend::s_OutputListener =
     {
@@ -901,13 +1017,13 @@ namespace gamescope
     };
     const wl_seat_listener CWaylandBackend::s_SeatListener =
     {
-        .capabilities = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Seat_Capabilities ),
-        .name         = WAYLAND_NULL(),
+        .capabilities = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_Seat_Capabilities ),
+        .name         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_Seat_Name ),
     };
     const wl_pointer_listener CWaylandBackend::s_PointerListener =
     {
-        .enter         = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Pointer_Enter ),
-        .leave         = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Pointer_Leave ),
+        .enter         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_Pointer_Enter ),
+        .leave         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_Pointer_Leave ),
         .motion        = WAYLAND_NULL(),
         .button        = WAYLAND_NULL(),
         .axis          = WAYLAND_NULL(),
@@ -920,16 +1036,16 @@ namespace gamescope
     const wl_keyboard_listener CWaylandBackend::s_KeyboardListener =
     {
         .keymap        = WAYLAND_NULL(),
-        .enter         = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Keyboard_Enter ),
-        .leave         = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Keyboard_Leave ),
+        .enter         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_Keyboard_Enter ),
+        .leave         = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_Keyboard_Leave ),
         .key           = WAYLAND_NULL(),
         .modifiers     = WAYLAND_NULL(),
         .repeat_info   = WAYLAND_NULL(),
     };
 	const zwp_locked_pointer_v1_listener CWaylandBackend::s_LockedPointerListener =
 	{
-		.locked        = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_LockedPointer_Locked ),
-		.unlocked      = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_LockedPointer_Unlocked ),
+		.locked        = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_LockedPointer_Locked ),
+		.unlocked      = WAYLAND_SEAT_USERDATA_TO_THIS( WaylandBackendSeat, CWaylandBackend, Wayland_LockedPointer_Unlocked ),
 	};
 
     const wp_color_manager_v1_listener CWaylandBackend::s_WPColorManagerListener
@@ -1338,11 +1454,17 @@ namespace gamescope
 
     void CWaylandConnector::SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection )
     {
+        // Selections are per-seat by protocol, so they go to one designated seat rather
+        // than to every seat we have bound.
+        WaylandBackendSeat *pSelectionSeat = m_pBackend->m_pSelectionSeat;
+        if ( !pSelectionSeat )
+            return;
+
         if ( m_pBackend->m_pDataDeviceManager && !m_pBackend->m_pDataDevice )
-            m_pBackend->m_pDataDevice = wl_data_device_manager_get_data_device( m_pBackend->m_pDataDeviceManager, m_pBackend->m_pSeat );
+            m_pBackend->m_pDataDevice = wl_data_device_manager_get_data_device( m_pBackend->m_pDataDeviceManager, pSelectionSeat->pSeat );
 
         if ( m_pBackend->m_pPrimarySelectionDeviceManager && !m_pBackend->m_pPrimarySelectionDevice )
-            m_pBackend->m_pPrimarySelectionDevice = zwp_primary_selection_device_manager_v1_get_device( m_pBackend->m_pPrimarySelectionDeviceManager, m_pBackend->m_pSeat );
+            m_pBackend->m_pPrimarySelectionDevice = zwp_primary_selection_device_manager_v1_get_device( m_pBackend->m_pPrimarySelectionDeviceManager, pSelectionSeat->pSeat );
 
         if ( eSelection == GAMESCOPE_SELECTION_CLIPBOARD && m_pBackend->m_pDataDevice )
         {
@@ -1354,7 +1476,7 @@ namespace gamescope
             wl_data_source_offer( source, "TEXT" );
             wl_data_source_offer( source, "STRING" );
             wl_data_source_offer( source, "UTF8_STRING" );
-            wl_data_device_set_selection( m_pBackend->m_pDataDevice, source, m_pBackend->m_uKeyboardEnterSerial );
+            wl_data_device_set_selection( m_pBackend->m_pDataDevice, source, pSelectionSeat->uKeyboardEnterSerial );
         }
         else if ( eSelection == GAMESCOPE_SELECTION_PRIMARY && m_pBackend->m_pPrimarySelectionDevice )
         {
@@ -1366,7 +1488,7 @@ namespace gamescope
             zwp_primary_selection_source_v1_offer( source, "TEXT" );
             zwp_primary_selection_source_v1_offer( source, "STRING" );
             zwp_primary_selection_source_v1_offer( source, "UTF8_STRING" );
-            zwp_primary_selection_device_v1_set_selection( m_pBackend->m_pPrimarySelectionDevice, source, m_pBackend->m_uPointerEnterSerial );
+            zwp_primary_selection_device_v1_set_selection( m_pBackend->m_pPrimarySelectionDevice, source, pSelectionSeat->uPointerEnterSerial );
         }
     }
 
@@ -2060,14 +2182,13 @@ namespace gamescope
             return false;
         }
 
-        wl_registry *pRegistry;
-        if ( !( pRegistry = wl_display_get_registry( m_pDisplay ) ) )
+        if ( !( m_pRegistry = wl_display_get_registry( m_pDisplay ) ) )
         {
             xdg_log.errorf( "Couldn't create Wayland registry." );
             return false;
         }
 
-        wl_registry_add_listener( pRegistry, &s_RegistryListener, this );
+        wl_registry_add_listener( m_pRegistry, &s_RegistryListener, this );
         wl_display_roundtrip( m_pDisplay );
 
         if ( !m_pCompositor || !m_pSubcompositor || !m_pXdgWmBase || !m_pLinuxDmabuf || !m_pViewporter || !m_pPresentation || !m_pRelativePointerManager || !m_pPointerConstraints || !m_pShm )
@@ -2081,10 +2202,13 @@ namespace gamescope
 		wl_region_add( m_pFullRegion, 0, 0, INT32_MAX, INT32_MAX );
 
         // Grab stuff from any extra bindings/listeners we set up, eg. format/modifiers.
+        // This is also where the seats' capabilities/name events land.
         wl_display_roundtrip( m_pDisplay );
 
-        wl_registry_destroy( pRegistry );
-        pRegistry = nullptr;
+        // Keep the registry alive so seats (and their capabilities) can come and go while
+        // we run, rather than only being visible at startup.
+
+        UpdateSelectionSeat();
 
         if ( m_pWPColorManager )
         {
@@ -2195,7 +2319,8 @@ namespace gamescope
         }
 
         m_pDefaultCursorInfo = GetX11HostCursor();
-        m_pDefaultCursorSurface = CursorInfoToSurface( m_pDefaultCursorInfo );
+        // The per-seat surfaces are created lazily by UpdateSeatCursor.
+        UpdateCursor();
 
         xdg_log.infof( "Post-Initted Wayland backend" );
 
@@ -2484,46 +2609,68 @@ namespace gamescope
     {
         m_pCursorInfo = info;
 
-        if ( m_pCursorSurface )
+        // Cursor surfaces are per-seat, so every seat's stale surface has to go. The
+        // replacements are created lazily by UpdateSeatCursor, which also means a seat
+        // that appears later picks up the current cursor without extra bookkeeping.
+        for ( auto &pWlSeat : m_Seats )
         {
-            wl_surface_destroy( m_pCursorSurface );
-            m_pCursorSurface = nullptr;
+            if ( pWlSeat->pCursorSurface )
+            {
+                wl_surface_destroy( pWlSeat->pCursorSurface );
+                pWlSeat->pCursorSurface = nullptr;
+            }
         }
-
-        m_pCursorSurface = CursorInfoToSurface( info );
 
         UpdateCursor();
     }
     void CWaylandBackend::SetRelativeMouseMode( wl_surface *pSurface, bool bRelative )
     {
-        if ( !m_pPointer )
-            return;
+        bool bChanged = false;
 
-        if ( !!bRelative != !!m_pLockedPointer || ( pSurface != m_pLockedSurface && bRelative ) )
+        for ( auto &pSeatPtr : m_Seats )
         {
-            if ( m_pLockedPointer )
+            WaylandBackendSeat *pWlSeat = pSeatPtr.get();
+
+            if ( !pWlSeat->pPointer )
+                continue;
+
+            // Nothing to do for this seat if it is already in the state we want.
+            if ( !!bRelative == !!pWlSeat->pLockedPointer && ( pSurface == pWlSeat->pLockedSurface || !bRelative ) )
+                continue;
+
+            if ( pWlSeat->pLockedPointer )
             {
-                assert( m_pRelativePointer );
+                assert( pWlSeat->pRelativePointer );
 
-                zwp_locked_pointer_v1_destroy( m_pLockedPointer );
-                m_pLockedPointer = nullptr;
-                m_bPointerLocked = false;
+                zwp_locked_pointer_v1_destroy( pWlSeat->pLockedPointer );
+                pWlSeat->pLockedPointer = nullptr;
+                pWlSeat->bPointerLocked = false;
 
-                zwp_relative_pointer_v1_destroy( m_pRelativePointer );
-                m_pRelativePointer = nullptr;
+                zwp_relative_pointer_v1_destroy( pWlSeat->pRelativePointer );
+                pWlSeat->pRelativePointer = nullptr;
 
-                m_pLockedSurface = nullptr;
+                pWlSeat->pLockedSurface = nullptr;
             }
 
 			if ( bRelative )
 			{
-				m_pLockedPointer = zwp_pointer_constraints_v1_lock_pointer( m_pPointerConstraints, pSurface, m_pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
-				zwp_locked_pointer_v1_add_listener( m_pLockedPointer, &s_LockedPointerListener, this );
+				// A lock is per (surface, seat), so locking each seat's pointer to the
+				// same surface is fine -- it is two locks on different seats, not two
+				// locks on one.
+				pWlSeat->pLockedPointer = zwp_pointer_constraints_v1_lock_pointer( m_pPointerConstraints, pSurface, pWlSeat->pPointer, nullptr, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT );
+				zwp_locked_pointer_v1_add_listener( pWlSeat->pLockedPointer, &s_LockedPointerListener, pWlSeat );
 
-				m_pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, m_pPointer );
+				pWlSeat->pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, pWlSeat->pPointer );
 
-				m_pLockedSurface = pSurface;
+				pWlSeat->pLockedSurface = pSurface;
 			}
+
+            bChanged = true;
+        }
+
+        if ( bChanged )
+        {
+            RecomputePointerLocked();
 
             m_InputThread.SetRelativePointer( bRelative );
 
@@ -2531,24 +2678,107 @@ namespace gamescope
         }
     }
 
-    void CWaylandBackend::UpdateCursor()
+    void CWaylandBackend::UpdateSeatCursor( WaylandBackendSeat *pWlSeat )
     {
         // Skip if we don't have a pointer or if the pointer isn't over a gamescope plane (libdecor frame)
-        if ( !m_pPointer || !m_bMouseEntered )
+        if ( !pWlSeat->pPointer || !pWlSeat->bMouseEntered )
             return;
 
-        bool bUseHostCursor = !m_bKeyboardEntered;
+        // The surfaces are per-seat and created on first use.
+        if ( !pWlSeat->pDefaultCursorSurface )
+            pWlSeat->pDefaultCursorSurface = CursorInfoToSurface( m_pDefaultCursorInfo );
+        if ( !pWlSeat->pCursorSurface )
+            pWlSeat->pCursorSurface = CursorInfoToSurface( m_pCursorInfo );
+
+        // "Do we have keyboard focus" is an aggregate question across all host seats.
+        bool bUseHostCursor = !AnyKeyboardEntered();
         bool bShowCursor = !m_bPointerLocked;
 
         if ( cv_wayland_mouse_warp_without_keyboard_focus )
             bUseHostCursor &= m_bPointerLocked;
 
-        if ( bUseHostCursor && m_pDefaultCursorSurface )
-            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pDefaultCursorSurface, m_pDefaultCursorInfo->uXHotspot, m_pDefaultCursorInfo->uYHotspot );
-        else if ( bShowCursor && m_pCursorSurface )
-            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, m_pCursorSurface, m_pCursorInfo->uXHotspot, m_pCursorInfo->uYHotspot );
+        if ( bUseHostCursor && pWlSeat->pDefaultCursorSurface )
+            wl_pointer_set_cursor( pWlSeat->pPointer, pWlSeat->uPointerEnterSerial, pWlSeat->pDefaultCursorSurface, m_pDefaultCursorInfo->uXHotspot, m_pDefaultCursorInfo->uYHotspot );
+        else if ( bShowCursor && pWlSeat->pCursorSurface )
+            wl_pointer_set_cursor( pWlSeat->pPointer, pWlSeat->uPointerEnterSerial, pWlSeat->pCursorSurface, m_pCursorInfo->uXHotspot, m_pCursorInfo->uYHotspot );
         else
-            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, nullptr, 0, 0 );
+            wl_pointer_set_cursor( pWlSeat->pPointer, pWlSeat->uPointerEnterSerial, nullptr, 0, 0 );
+    }
+
+    void CWaylandBackend::UpdateCursor()
+    {
+        for ( auto &pWlSeat : m_Seats )
+            UpdateSeatCursor( pWlSeat.get() );
+    }
+
+    bool CWaylandBackend::AnyKeyboardEntered() const
+    {
+        for ( const auto &pWlSeat : m_Seats )
+        {
+            if ( pWlSeat->bKeyboardEntered )
+                return true;
+        }
+
+        return false;
+    }
+
+    void CWaylandBackend::RecomputePointerLocked()
+    {
+        bool bLocked = false;
+
+        for ( const auto &pWlSeat : m_Seats )
+        {
+            if ( pWlSeat->bPointerLocked )
+            {
+                bLocked = true;
+                break;
+            }
+        }
+
+        m_bPointerLocked = bLocked;
+    }
+
+    void CWaylandBackend::UpdateSelectionSeat()
+    {
+        // Prefer a seat that looks like a real user seat (pointer + keyboard) over eg. a
+        // keyboard-only injection seat, which has no business owning our clipboard.
+        WaylandBackendSeat *pBest = nullptr;
+
+        for ( auto &pSeatPtr : m_Seats )
+        {
+            WaylandBackendSeat *pWlSeat = pSeatPtr.get();
+
+            if ( !( pWlSeat->uCaps & WL_SEAT_CAPABILITY_KEYBOARD ) )
+                continue;
+
+            if ( pWlSeat->uCaps & WL_SEAT_CAPABILITY_POINTER )
+            {
+                pBest = pWlSeat;
+                break;
+            }
+
+            if ( !pBest )
+                pBest = pWlSeat;
+        }
+
+        if ( pBest == m_pSelectionSeat )
+            return;
+
+        // The devices belong to the old seat, so they have to be recreated against the new
+        // one. SetSelection binds them lazily when it next needs them.
+        if ( m_pDataDevice )
+        {
+            wl_data_device_release( m_pDataDevice );
+            m_pDataDevice = nullptr;
+        }
+
+        if ( m_pPrimarySelectionDevice )
+        {
+            zwp_primary_selection_device_v1_destroy( m_pPrimarySelectionDevice );
+            m_pPrimarySelectionDevice = nullptr;
+        }
+
+        m_pSelectionSeat = pBest;
     }
 
     /////////////////////
@@ -2557,19 +2787,23 @@ namespace gamescope
 
     void CWaylandBackend::Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion )
     {
-        if ( !strcmp( pInterface, wl_compositor_interface.name ) && uVersion >= 4u )
+        // NOTE: We keep the registry alive for the lifetime of the backend so that seats
+        // can be hot-plugged, which means this can be called long after init. The
+        // singleton globals below are therefore guarded so a re-advertisement can never
+        // overwrite (and leak) an existing binding.
+        if ( !strcmp( pInterface, wl_compositor_interface.name ) && uVersion >= 4u && !m_pCompositor )
         {
             m_pCompositor = (wl_compositor *)wl_registry_bind( pRegistry, uName, &wl_compositor_interface, 4u );
         }
-        if ( !strcmp( pInterface, wp_single_pixel_buffer_manager_v1_interface.name ) )
+        if ( !strcmp( pInterface, wp_single_pixel_buffer_manager_v1_interface.name ) && !m_pSinglePixelBufferManager )
         {
             m_pSinglePixelBufferManager = (wp_single_pixel_buffer_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_single_pixel_buffer_manager_v1_interface, 1u );
         }
-        else if ( !strcmp( pInterface, wl_subcompositor_interface.name ) )
+        else if ( !strcmp( pInterface, wl_subcompositor_interface.name ) && !m_pSubcompositor )
         {
             m_pSubcompositor = (wl_subcompositor *)wl_registry_bind( pRegistry, uName, &wl_subcompositor_interface, 1u );
         }
-        else if ( !strcmp( pInterface, xdg_wm_base_interface.name ) && uVersion >= 1u )
+        else if ( !strcmp( pInterface, xdg_wm_base_interface.name ) && uVersion >= 1u && !m_pXdgWmBase )
         {
             static constexpr xdg_wm_base_listener s_Listener =
             {
@@ -2581,7 +2815,7 @@ namespace gamescope
             m_pXdgWmBase = (xdg_wm_base *)wl_registry_bind( pRegistry, uName, &xdg_wm_base_interface, 1u );
             xdg_wm_base_add_listener( m_pXdgWmBase, &s_Listener, this );
         }
-        else if ( !strcmp( pInterface, zwp_linux_dmabuf_v1_interface.name ) && uVersion >= 3 )
+        else if ( !strcmp( pInterface, zwp_linux_dmabuf_v1_interface.name ) && uVersion >= 3 && !m_pLinuxDmabuf )
         {
             m_pLinuxDmabuf = (zwp_linux_dmabuf_v1 *)wl_registry_bind( pRegistry, uName, &zwp_linux_dmabuf_v1_interface, 3u );
             static constexpr zwp_linux_dmabuf_v1_listener s_Listener =
@@ -2591,16 +2825,19 @@ namespace gamescope
             };
             zwp_linux_dmabuf_v1_add_listener( m_pLinuxDmabuf, &s_Listener, this );
         }
-        else if ( !strcmp( pInterface, wp_viewporter_interface.name ) )
+        else if ( !strcmp( pInterface, wp_viewporter_interface.name ) && !m_pViewporter )
         {
             m_pViewporter = (wp_viewporter *)wl_registry_bind( pRegistry, uName, &wp_viewporter_interface, 1u );
         }
-        else if ( !strcmp( pInterface, wl_seat_interface.name ) && uVersion >= 8u )
+        else if ( !strcmp( pInterface, wl_seat_interface.name ) )
         {
-            m_pSeat = (wl_seat *)wl_registry_bind( pRegistry, uName, &wl_seat_interface, 8u );
-            wl_seat_add_listener( m_pSeat, &s_SeatListener, this );
+            // Bind every seat the host offers, not just the last one advertised.
+            if ( uVersion >= 8u )
+                CreateSeat( uName, uVersion );
+            else
+                xdg_log.infof( "Ignoring wl_seat %u: version %u is older than the 8 we need.", uName, uVersion );
         }
-        else if ( !strcmp( pInterface, wp_presentation_interface.name ) )
+        else if ( !strcmp( pInterface, wp_presentation_interface.name ) && !m_pPresentation )
         {
             m_pPresentation = (wp_presentation *)wl_registry_bind( pRegistry, uName, &wp_presentation_interface, 1u );
         }
@@ -2610,43 +2847,120 @@ namespace gamescope
             wl_output_add_listener( pOutput , &s_OutputListener, this );
             m_pOutputs.emplace( std::make_pair<struct wl_output *, WaylandOutputInfo>( std::move( pOutput ), WaylandOutputInfo{} ) );
         }
-        else if ( !strcmp( pInterface, frog_color_management_factory_v1_interface.name ) )
+        else if ( !strcmp( pInterface, frog_color_management_factory_v1_interface.name ) && !m_pFrogColorMgmtFactory )
         {
             m_pFrogColorMgmtFactory = (frog_color_management_factory_v1 *)wl_registry_bind( pRegistry, uName, &frog_color_management_factory_v1_interface, 1u );
         }
-        else if ( !strcmp( pInterface, wp_color_manager_v1_interface.name ) )
+        else if ( !strcmp( pInterface, wp_color_manager_v1_interface.name ) && !m_pWPColorManager )
         {
             m_pWPColorManager = (wp_color_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_color_manager_v1_interface, std::min(3u, uVersion) );
             wp_color_manager_v1_add_listener( m_pWPColorManager, &s_WPColorManagerListener, this );
         }
-        else if ( !strcmp( pInterface, zwp_pointer_constraints_v1_interface.name ) )
+        else if ( !strcmp( pInterface, zwp_pointer_constraints_v1_interface.name ) && !m_pPointerConstraints )
         {
             m_pPointerConstraints = (zwp_pointer_constraints_v1 *)wl_registry_bind( pRegistry, uName, &zwp_pointer_constraints_v1_interface, 1u );
         }
-        else if ( !strcmp( pInterface, zwp_relative_pointer_manager_v1_interface.name ) )
+        else if ( !strcmp( pInterface, zwp_relative_pointer_manager_v1_interface.name ) && !m_pRelativePointerManager )
         {
             m_pRelativePointerManager = (zwp_relative_pointer_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_relative_pointer_manager_v1_interface, 1u );
         }
-        else if ( !strcmp( pInterface, wp_fractional_scale_manager_v1_interface.name ) )
+        else if ( !strcmp( pInterface, wp_fractional_scale_manager_v1_interface.name ) && !m_pFractionalScaleManager )
         {
             m_pFractionalScaleManager = (wp_fractional_scale_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_fractional_scale_manager_v1_interface, 1u );
         }
-        else if ( !strcmp( pInterface, wl_shm_interface.name ) )
+        else if ( !strcmp( pInterface, wl_shm_interface.name ) && !m_pShm )
         {
             m_pShm = (wl_shm *)wl_registry_bind( pRegistry, uName, &wl_shm_interface, 1u );
         }
-        else if ( !strcmp( pInterface, xdg_toplevel_icon_manager_v1_interface.name ) )
+        else if ( !strcmp( pInterface, xdg_toplevel_icon_manager_v1_interface.name ) && !m_pToplevelIconManager )
         {
             m_pToplevelIconManager = (xdg_toplevel_icon_manager_v1 *)wl_registry_bind( pRegistry, uName, &xdg_toplevel_icon_manager_v1_interface, 1u );
         }
-        else if ( !strcmp( pInterface, wl_data_device_manager_interface.name ) )
+        else if ( !strcmp( pInterface, wl_data_device_manager_interface.name ) && !m_pDataDeviceManager )
         {
             m_pDataDeviceManager = (wl_data_device_manager *)wl_registry_bind( pRegistry, uName, &wl_data_device_manager_interface, 3u );
         }
-        else if ( !strcmp( pInterface, zwp_primary_selection_device_manager_v1_interface.name ) )
+        else if ( !strcmp( pInterface, zwp_primary_selection_device_manager_v1_interface.name ) && !m_pPrimarySelectionDeviceManager )
         {
             m_pPrimarySelectionDeviceManager = (zwp_primary_selection_device_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_primary_selection_device_manager_v1_interface, 1u );
         }
+    }
+
+    void CWaylandBackend::Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName )
+    {
+        for ( auto &pSeatPtr : m_Seats )
+        {
+            if ( pSeatPtr->uGlobalName == uName )
+            {
+                DestroySeat( pSeatPtr.get() );
+                return;
+            }
+        }
+    }
+
+    WaylandBackendSeat *CWaylandBackend::CreateSeat( uint32_t uGlobalName, uint32_t uVersion )
+    {
+        std::unique_ptr<WaylandBackendSeat> pWlSeat = std::make_unique<WaylandBackendSeat>();
+        pWlSeat->pOwner = this;
+        pWlSeat->uGlobalName = uGlobalName;
+        pWlSeat->pSeat = (wl_seat *)wl_registry_bind( m_pRegistry, uGlobalName, &wl_seat_interface, 8u );
+
+        // The seat struct is the listener userdata, so it must not move. That is why these
+        // live behind unique_ptrs in a vector rather than being vector elements.
+        wl_seat_add_listener( pWlSeat->pSeat, &s_SeatListener, pWlSeat.get() );
+
+        m_Seats.emplace_back( std::move( pWlSeat ) );
+        return m_Seats.back().get();
+    }
+
+    void CWaylandBackend::DestroySeat( WaylandBackendSeat *pWlSeat )
+    {
+        xdg_log.infof( "Host seat went away: %s", pWlSeat->sName.empty() ? "<unnamed>" : pWlSeat->sName.c_str() );
+
+        if ( pWlSeat->pLockedPointer )
+        {
+            zwp_locked_pointer_v1_destroy( pWlSeat->pLockedPointer );
+            pWlSeat->pLockedPointer = nullptr;
+        }
+
+        if ( pWlSeat->pRelativePointer )
+        {
+            zwp_relative_pointer_v1_destroy( pWlSeat->pRelativePointer );
+            pWlSeat->pRelativePointer = nullptr;
+        }
+
+        if ( pWlSeat->pPointer )
+        {
+            wl_pointer_release( pWlSeat->pPointer );
+            pWlSeat->pPointer = nullptr;
+        }
+
+        if ( pWlSeat->pKeyboard )
+        {
+            wl_keyboard_release( pWlSeat->pKeyboard );
+            pWlSeat->pKeyboard = nullptr;
+        }
+
+        if ( pWlSeat->pCursorSurface )
+        {
+            wl_surface_destroy( pWlSeat->pCursorSurface );
+            pWlSeat->pCursorSurface = nullptr;
+        }
+
+        if ( pWlSeat->pDefaultCursorSurface )
+        {
+            wl_surface_destroy( pWlSeat->pDefaultCursorSurface );
+            pWlSeat->pDefaultCursorSurface = nullptr;
+        }
+
+        wl_seat_release( pWlSeat->pSeat );
+
+        std::erase_if( m_Seats, [ pWlSeat ]( const std::unique_ptr<WaylandBackendSeat> &pOther ){ return pOther.get() == pWlSeat; } );
+
+        // All of these can depend on the seat that just went away.
+        UpdateSelectionSeat();
+        RecomputePointerLocked();
+        UpdateCursor();
     }
 
     void CWaylandBackend::Wayland_Modifier( zwp_linux_dmabuf_v1 *pDmabuf, uint32_t uFormat, uint32_t uModifierHi, uint32_t uModifierLo )
@@ -2694,90 +3008,107 @@ namespace gamescope
 
     // Seat
 
-    void CWaylandBackend::Wayland_Seat_Capabilities( wl_seat *pSeat, uint32_t uCapabilities )
+    void CWaylandBackend::Wayland_Seat_Capabilities( WaylandBackendSeat *pWlSeat, wl_seat *pSeat, uint32_t uCapabilities )
     {
-        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_POINTER ) != !!m_pPointer )
+        pWlSeat->uCaps = uCapabilities;
+
+        // NOTE: Create the devices from the seat this event is *for*, not from some other
+        // seat we happen to have bound. Getting this wrong is what used to hand us a
+        // pointer on a seat that has none.
+        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_POINTER ) != !!pWlSeat->pPointer )
         {
-            if ( m_pPointer )
+            if ( pWlSeat->pPointer )
             {
-                wl_pointer_release( m_pPointer );
-                m_pPointer = nullptr;
+                wl_pointer_release( pWlSeat->pPointer );
+                pWlSeat->pPointer = nullptr;
             }
             else
             {
-                m_pPointer = wl_seat_get_pointer( m_pSeat );
-                wl_pointer_add_listener( m_pPointer, &s_PointerListener, this );
+                pWlSeat->pPointer = wl_seat_get_pointer( pWlSeat->pSeat );
+                wl_pointer_add_listener( pWlSeat->pPointer, &s_PointerListener, pWlSeat );
             }
         }
 
-        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_KEYBOARD ) != !!m_pKeyboard )
+        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_KEYBOARD ) != !!pWlSeat->pKeyboard )
         {
-            if ( m_pKeyboard )
+            if ( pWlSeat->pKeyboard )
             {
-                wl_keyboard_release( m_pKeyboard );
-                m_pKeyboard = nullptr;
+                wl_keyboard_release( pWlSeat->pKeyboard );
+                pWlSeat->pKeyboard = nullptr;
 
-                m_bKeyboardEntered = false;
+                pWlSeat->bKeyboardEntered = false;
                 UpdateCursor();
             }
             else
             {
-                m_pKeyboard = wl_seat_get_keyboard( m_pSeat );
-                wl_keyboard_add_listener( m_pKeyboard, &s_KeyboardListener, this );
+                pWlSeat->pKeyboard = wl_seat_get_keyboard( pWlSeat->pSeat );
+                wl_keyboard_add_listener( pWlSeat->pKeyboard, &s_KeyboardListener, pWlSeat );
             }
         }
+
+        // Which seat owns the clipboard depends on capabilities, so revisit it.
+        UpdateSelectionSeat();
+    }
+
+    void CWaylandBackend::Wayland_Seat_Name( WaylandBackendSeat *pWlSeat, wl_seat *pSeat, const char *pName )
+    {
+        pWlSeat->sName = pName ? pName : "";
+        xdg_log.infof( "Host seat: %s", pWlSeat->sName.c_str() );
     }
 
     // Pointer
 
-    void CWaylandBackend::Wayland_Pointer_Enter( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
+    void CWaylandBackend::Wayland_Pointer_Enter( WaylandBackendSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
     {
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-        m_uPointerEnterSerial = uSerial;
-        m_bMouseEntered = true;
+        pWlSeat->uPointerEnterSerial = uSerial;
+        pWlSeat->bMouseEntered = true;
 
-        UpdateCursor();
+        UpdateSeatCursor( pWlSeat );
     }
-    void CWaylandBackend::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
+    void CWaylandBackend::Wayland_Pointer_Leave( WaylandBackendSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
     {
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-        m_bMouseEntered = false;
+        pWlSeat->bMouseEntered = false;
     }
 
     // Keyboard
 
-    void CWaylandBackend::Wayland_Keyboard_Enter( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys )
+    void CWaylandBackend::Wayland_Keyboard_Enter( WaylandBackendSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys )
     {
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-        m_uKeyboardEnterSerial = uSerial;
-        m_bKeyboardEntered = true;
+        pWlSeat->uKeyboardEnterSerial = uSerial;
+        pWlSeat->bKeyboardEntered = true;
 
+        // Keyboard focus feeds the aggregate used by every seat's cursor, so refresh all.
         UpdateCursor();
     }
-    void CWaylandBackend::Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
+    void CWaylandBackend::Wayland_Keyboard_Leave( WaylandBackendSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
     {
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-        m_bKeyboardEntered = false;
+        pWlSeat->bKeyboardEntered = false;
 
         UpdateCursor();
     }
 
-	void CWaylandBackend::Wayland_LockedPointer_Locked( zwp_locked_pointer_v1 *pLockedPointer )
+	void CWaylandBackend::Wayland_LockedPointer_Locked( WaylandBackendSeat *pWlSeat, zwp_locked_pointer_v1 *pLockedPointer )
 	{
-		m_bPointerLocked = true;
+		pWlSeat->bPointerLocked = true;
+		RecomputePointerLocked();
 		UpdateCursor();
 	}
-	void CWaylandBackend::Wayland_LockedPointer_Unlocked( zwp_locked_pointer_v1 *pLockedPointer )
+	void CWaylandBackend::Wayland_LockedPointer_Unlocked( WaylandBackendSeat *pWlSeat, zwp_locked_pointer_v1 *pLockedPointer )
 	{
-		m_bPointerLocked = false;
+		pWlSeat->bPointerLocked = false;
+		RecomputePointerLocked();
 		UpdateCursor();
 	}
 
@@ -2872,24 +3203,26 @@ namespace gamescope
             return false;
         }
 
-        wl_registry *pRegistry;
-        if ( !( pRegistry = wl_display_get_registry( m_pDisplayWrapper.get() ) ) )
+        if ( !( m_pRegistry = wl_display_get_registry( m_pDisplayWrapper.get() ) ) )
         {
             xdg_log.errorf( "Couldn't create registry for input thread" );
             return false;
         }
-        wl_registry_add_listener( pRegistry, &s_RegistryListener, this );
+        wl_registry_add_listener( m_pRegistry, &s_RegistryListener, this );
 
         wl_display_roundtrip_queue( pBackend->GetDisplay(), m_pQueue );
         wl_display_roundtrip_queue( pBackend->GetDisplay(), m_pQueue );
 
-        wl_registry_destroy( pRegistry );
-        pRegistry = nullptr;
+        // Keep the registry so seats can be hot-plugged while we run.
 
-        if ( !m_pSeat || !m_pRelativePointerManager )
         {
-            xdg_log.errorf( "Couldn't create Wayland input objects." );
-            return false;
+            std::scoped_lock lock{ m_SeatsMutex };
+
+            if ( m_Seats.empty() || !m_pRelativePointerManager )
+            {
+                xdg_log.errorf( "Couldn't create Wayland input objects." );
+                return false;
+            }
         }
 
         m_bInitted = true;
@@ -2991,19 +3324,53 @@ namespace gamescope
 
     void CWaylandInputThread::SetRelativePointer( bool bRelative )
     {
-        if ( bRelative == !!m_pRelativePointer.load() )
+        // Called from the main thread while the input thread may be adding or removing
+        // seats, hence the lock.
+        std::scoped_lock lock{ m_SeatsMutex };
+
+        if ( bRelative == m_bRelativePointerWanted )
             return;
+
+        m_bRelativePointerWanted = bRelative;
+
+        for ( auto &pSeatPtr : m_Seats )
+            UpdateSeatRelativePointer( pSeatPtr.get() );
+    }
+
+    // Bring one seat's relative pointer in line with m_bRelativePointerWanted.
+    // Callers must hold m_SeatsMutex.
+    void CWaylandInputThread::UpdateSeatRelativePointer( WaylandInputSeat *pWlSeat )
+    {
+        const bool bWanted = m_bRelativePointerWanted && pWlSeat->pPointer != nullptr;
+
+        if ( bWanted == !!pWlSeat->pRelativePointer.load() )
+            return;
+
         // This constructors/destructors the display's mutex, so should be safe to do across threads.
-        if ( !bRelative )
+        if ( !bWanted )
         {
-            m_pRelativePointer = nullptr;
+            pWlSeat->pRelativePointer = nullptr;
         }
         else
         {
-            zwp_relative_pointer_v1 *pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, m_pPointer );
-            m_pRelativePointer = std::shared_ptr<zwp_relative_pointer_v1>{ pRelativePointer, []( zwp_relative_pointer_v1 *pObject ){ zwp_relative_pointer_v1_destroy( pObject ); } };
-            zwp_relative_pointer_v1_add_listener( pRelativePointer, &s_RelativePointerListener, this );
+            zwp_relative_pointer_v1 *pRelativePointer = zwp_relative_pointer_manager_v1_get_relative_pointer( m_pRelativePointerManager, pWlSeat->pPointer );
+            pWlSeat->pRelativePointer = std::shared_ptr<zwp_relative_pointer_v1>{ pRelativePointer, []( zwp_relative_pointer_v1 *pObject ){ zwp_relative_pointer_v1_destroy( pObject ); } };
+            zwp_relative_pointer_v1_add_listener( pRelativePointer, &s_RelativePointerListener, pWlSeat );
         }
+    }
+
+    // Only ever called from the input thread, which is also the only thread that mutates
+    // m_Seats, so this needs no lock. (The lock exists to keep the main thread's
+    // SetRelativePointer from walking the list while we add or remove a seat.)
+    bool CWaylandInputThread::AnyKeyboardEntered() const
+    {
+        for ( const auto &pWlSeat : m_Seats )
+        {
+            if ( pWlSeat->bKeyboardEntered )
+                return true;
+        }
+
+        return false;
     }
 
     static bool IsHotkey( uint32_t uKey )
@@ -3025,23 +3392,23 @@ namespace gamescope
         }
     }
 
-    void CWaylandInputThread::HandleKey( uint32_t uKey, bool bPressed )
+    void CWaylandInputThread::HandleKey( WaylandInputSeat *pWlSeat, uint32_t uKey, bool bPressed )
     {
         if ( bPressed )
         {
-            m_uScancodesHeld.insert( uKey );
+            pWlSeat->uScancodesHeld.insert( uKey );
 
-            if ( ( m_uKeyModifiers & m_uModMask[ GAMESCOPE_WAYLAND_MOD_META ] ) && IsHotkey( uKey ) )
+            if ( ( pWlSeat->uKeyModifiers & pWlSeat->uModMask[ GAMESCOPE_WAYLAND_MOD_META ] ) && IsHotkey( uKey ) )
             {
-                m_uScancodesConsumed.insert( uKey );
+                pWlSeat->uScancodesConsumed.insert( uKey );
                 return;
             }
         }
         else
         {
-            m_uScancodesHeld.erase( uKey );
+            pWlSeat->uScancodesHeld.erase( uKey );
 
-            if ( m_uScancodesConsumed.erase( uKey ) )
+            if ( pWlSeat->uScancodesConsumed.erase( uKey ) )
             {
                 RunHotkey( uKey );
                 return;
@@ -3101,137 +3468,265 @@ namespace gamescope
         }
     }
 
-    void CWaylandInputThread::ReleaseHeldKeys()
+    // Must be called WITHOUT m_SeatsMutex held, see DestroySeat.
+    void CWaylandInputThread::ReleaseHeldKeys( WaylandInputSeat *pWlSeat )
     {
-        m_uKeyModifiers = 0;
+        pWlSeat->uKeyModifiers = 0;
+        pWlSeat->uModsDepressed = 0;
+        pWlSeat->uModsLatched = 0;
 
         wlserver_lock();
-        for ( uint32_t uKey : m_uScancodesHeld )
+        for ( uint32_t uKey : pWlSeat->uScancodesHeld )
         {
-            if ( !m_uScancodesConsumed.contains( uKey ) )
+            if ( !pWlSeat->uScancodesConsumed.contains( uKey ) )
                 wlserver_key( uKey, false, ++m_uFakeTimestamp );
         }
-        wlserver_keyboard_release_modifiers();
+        ForwardModifiers();
         wlserver_unlock();
 
-        m_uScancodesHeld.clear();
-        m_uScancodesConsumed.clear();
+        pWlSeat->uScancodesHeld.clear();
+        pWlSeat->uScancodesConsumed.clear();
+    }
+
+    // There is only one internal keyboard, so give it the union of the modifiers of every
+    // seat that has keyboard focus. Forwarding each seat's own state would let an idle seat
+    // clear what is held down on another.
+    //
+    // Input thread only, with the wlserver lock held.
+    void CWaylandInputThread::ForwardModifiers()
+    {
+        if ( !AnyKeyboardEntered() )
+        {
+            // Keeps the locked modifiers and the layout.
+            wlserver_keyboard_release_modifiers();
+            return;
+        }
+
+        uint32_t uModsDepressed = 0;
+        uint32_t uModsLatched = 0;
+        uint32_t uModsLocked = 0;
+
+        for ( const auto &pWlSeat : m_Seats )
+        {
+            if ( !pWlSeat->bKeyboardEntered )
+                continue;
+
+            uModsDepressed |= pWlSeat->uModsDepressed;
+            uModsLatched |= pWlSeat->uModsLatched;
+            uModsLocked |= pWlSeat->uModsLocked;
+        }
+
+        wlserver_keyboard_modifiers( uModsDepressed & 0xff, uModsLatched & 0xff, uModsLocked & 0xff, m_uKeyGroup );
     }
 
     // Registry
 
     void CWaylandInputThread::Wayland_Registry_Global( wl_registry *pRegistry, uint32_t uName, const char *pInterface, uint32_t uVersion )
     {
-        if ( !strcmp( pInterface, wl_seat_interface.name ) && uVersion >= 8u )
+        if ( !strcmp( pInterface, wl_seat_interface.name ) )
         {
-            m_pSeat = (wl_seat *)wl_registry_bind( pRegistry, uName, &wl_seat_interface, 8u );
-            wl_seat_add_listener( m_pSeat, &s_SeatListener, this );
+            // Bind every seat the host offers, not just the last one advertised.
+            if ( uVersion >= 8u )
+                CreateSeat( uName, uVersion );
+            else
+                xdg_log.infof( "Input thread ignoring wl_seat %u: version %u is older than the 8 we need.", uName, uVersion );
         }
-        else if ( !strcmp( pInterface, zwp_relative_pointer_manager_v1_interface.name ) )
+        else if ( !strcmp( pInterface, zwp_relative_pointer_manager_v1_interface.name ) && !m_pRelativePointerManager )
         {
             m_pRelativePointerManager = (zwp_relative_pointer_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_relative_pointer_manager_v1_interface, 1u );
         }
     }
 
-    // Seat
-
-    void CWaylandInputThread::Wayland_Seat_Capabilities( wl_seat *pSeat, uint32_t uCapabilities )
+    void CWaylandInputThread::Wayland_Registry_GlobalRemove( wl_registry *pRegistry, uint32_t uName )
     {
-        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_POINTER ) != !!m_pPointer )
+        // No lock to search: we are on the input thread, the only thread that mutates
+        // m_Seats.
+        for ( auto &pSeatPtr : m_Seats )
         {
-            if ( m_pPointer )
+            if ( pSeatPtr->uGlobalName == uName )
             {
-                wl_pointer_release( m_pPointer );
-                m_pPointer = nullptr;
-            }
-            else
-            {
-                m_pPointer = wl_seat_get_pointer( m_pSeat );
-                wl_pointer_add_listener( m_pPointer, &s_PointerListener, this );
-            }
-        }
-
-        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_KEYBOARD ) != !!m_pKeyboard )
-        {
-            if ( m_pKeyboard )
-            {
-                wl_keyboard_release( m_pKeyboard );
-                m_pKeyboard = nullptr;
-
-                if ( m_bKeyboardEntered )
-                {
-                    m_bKeyboardEntered = false;
-                    ReleaseHeldKeys();
-                }
-            }
-            else
-            {
-                m_pKeyboard = wl_seat_get_keyboard( m_pSeat );
-                wl_keyboard_add_listener( m_pKeyboard, &s_KeyboardListener, this );
-            }
-        }
-
-        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_TOUCH ) != !!m_pTouch )
-        {
-            if ( m_pTouch )
-            {
-                Wayland_Touch_Cancel( m_pTouch );
-                wl_touch_release( m_pTouch );
-                m_pTouch = nullptr;
-            }
-            else
-            {
-                m_pTouch = wl_seat_get_touch( m_pSeat );
-                wl_touch_add_listener( m_pTouch, &s_TouchListener, this );
+                DestroySeat( pSeatPtr.get() );
+                return;
             }
         }
     }
 
-    void CWaylandInputThread::Wayland_Seat_Name( wl_seat *pSeat, const char *pName )
+    WaylandInputSeat *CWaylandInputThread::CreateSeat( uint32_t uGlobalName, uint32_t uVersion )
     {
-        xdg_log.infof( "Seat name: %s", pName );
+        std::scoped_lock lock{ m_SeatsMutex };
+
+        std::unique_ptr<WaylandInputSeat> pWlSeat = std::make_unique<WaylandInputSeat>();
+        pWlSeat->pOwner = this;
+        pWlSeat->uGlobalName = uGlobalName;
+        pWlSeat->pSeat = (wl_seat *)wl_registry_bind( m_pRegistry, uGlobalName, &wl_seat_interface, 8u );
+
+        // The seat struct is the listener userdata, so it must not move.
+        wl_seat_add_listener( pWlSeat->pSeat, &s_SeatListener, pWlSeat.get() );
+
+        m_Seats.emplace_back( std::move( pWlSeat ) );
+        return m_Seats.back().get();
+    }
+
+    // Must be called WITHOUT m_SeatsMutex held. Releasing the seat's held keys reaches into
+    // wlserver, and the main thread can call SetRelativePointer (which takes m_SeatsMutex)
+    // from under the wlserver lock -- holding our lock across wlserver would invert that
+    // order.
+    void CWaylandInputThread::DestroySeat( WaylandInputSeat *pWlSeat )
+    {
+        // Let go of anything this seat was holding down, or the app keeps it forever.
+        if ( pWlSeat->bKeyboardEntered )
+        {
+            pWlSeat->bKeyboardEntered = false;
+            ReleaseHeldKeys( pWlSeat );
+        }
+
+        if ( pWlSeat->pTouch )
+            Wayland_Touch_Cancel( pWlSeat, pWlSeat->pTouch );
+
+        std::scoped_lock lock{ m_SeatsMutex };
+
+        pWlSeat->pRelativePointer = nullptr;
+
+        if ( pWlSeat->pPointer )
+        {
+            wl_pointer_release( pWlSeat->pPointer );
+            pWlSeat->pPointer = nullptr;
+        }
+
+        if ( pWlSeat->pKeyboard )
+        {
+            wl_keyboard_release( pWlSeat->pKeyboard );
+            pWlSeat->pKeyboard = nullptr;
+        }
+
+        if ( pWlSeat->pTouch )
+        {
+            wl_touch_release( pWlSeat->pTouch );
+            pWlSeat->pTouch = nullptr;
+        }
+
+        xkb_keymap_unref( pWlSeat->pXkbKeymap );
+        pWlSeat->pXkbKeymap = nullptr;
+
+        wl_seat_release( pWlSeat->pSeat );
+
+        std::erase_if( m_Seats, [ pWlSeat ]( const std::unique_ptr<WaylandInputSeat> &pOther ){ return pOther.get() == pWlSeat; } );
+    }
+
+    // Seat
+
+    void CWaylandInputThread::Wayland_Seat_Capabilities( WaylandInputSeat *pWlSeat, wl_seat *pSeat, uint32_t uCapabilities )
+    {
+        // Let go of whatever is held on a device that is going away. This reaches into
+        // wlserver, so it has to happen before we take m_SeatsMutex, see DestroySeat.
+        if ( !( uCapabilities & WL_SEAT_CAPABILITY_KEYBOARD ) && pWlSeat->bKeyboardEntered )
+        {
+            pWlSeat->bKeyboardEntered = false;
+            ReleaseHeldKeys( pWlSeat );
+        }
+
+        if ( !( uCapabilities & WL_SEAT_CAPABILITY_TOUCH ) && pWlSeat->pTouch )
+            Wayland_Touch_Cancel( pWlSeat, pWlSeat->pTouch );
+
+        std::scoped_lock lock{ m_SeatsMutex };
+
+        pWlSeat->uCaps = uCapabilities;
+
+        // NOTE: Create the devices from the seat this event is *for*, not from some other
+        // seat we happen to have bound.
+        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_POINTER ) != !!pWlSeat->pPointer )
+        {
+            if ( pWlSeat->pPointer )
+            {
+                wl_pointer_release( pWlSeat->pPointer );
+                pWlSeat->pPointer = nullptr;
+            }
+            else
+            {
+                pWlSeat->pPointer = wl_seat_get_pointer( pWlSeat->pSeat );
+                wl_pointer_add_listener( pWlSeat->pPointer, &s_PointerListener, pWlSeat );
+            }
+
+            // A seat that just gained (or lost) a pointer needs its relative pointer
+            // brought in line with whatever mode we are currently in.
+            UpdateSeatRelativePointer( pWlSeat );
+        }
+
+        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_KEYBOARD ) != !!pWlSeat->pKeyboard )
+        {
+            if ( pWlSeat->pKeyboard )
+            {
+                wl_keyboard_release( pWlSeat->pKeyboard );
+                pWlSeat->pKeyboard = nullptr;
+            }
+            else
+            {
+                pWlSeat->pKeyboard = wl_seat_get_keyboard( pWlSeat->pSeat );
+                wl_keyboard_add_listener( pWlSeat->pKeyboard, &s_KeyboardListener, pWlSeat );
+            }
+        }
+
+        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_TOUCH ) != !!pWlSeat->pTouch )
+        {
+            if ( pWlSeat->pTouch )
+            {
+                wl_touch_release( pWlSeat->pTouch );
+                pWlSeat->pTouch = nullptr;
+            }
+            else
+            {
+                pWlSeat->pTouch = wl_seat_get_touch( pWlSeat->pSeat );
+                wl_touch_add_listener( pWlSeat->pTouch, &s_TouchListener, pWlSeat );
+            }
+        }
+    }
+
+    void CWaylandInputThread::Wayland_Seat_Name( WaylandInputSeat *pWlSeat, wl_seat *pSeat, const char *pName )
+    {
+        pWlSeat->sName = pName ? pName : "";
+        xdg_log.infof( "Seat name: %s", pWlSeat->sName.c_str() );
     }
 
     // Pointer
 
-	void CWaylandInputThread::Wayland_Pointer_Enter( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
+	void CWaylandInputThread::Wayland_Pointer_Enter( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
 	{
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-		m_pCurrentCursorSurface = pSurface;
-		m_bMouseEntered = true;
-		m_uPointerEnterSerial = uSerial;
+		pWlSeat->pCurrentCursorSurface = pSurface;
+		pWlSeat->bMouseEntered = true;
+		pWlSeat->uPointerEnterSerial = uSerial;
 
-		Wayland_Pointer_Motion( pPointer, 0, fSurfaceX, fSurfaceY );
+		Wayland_Pointer_Motion( pWlSeat, pPointer, 0, fSurfaceX, fSurfaceY );
 	}
-	void CWaylandInputThread::Wayland_Pointer_Leave( wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
+	void CWaylandInputThread::Wayland_Pointer_Leave( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, wl_surface *pSurface )
 	{
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-		m_pCurrentCursorSurface = nullptr;
-		m_bMouseEntered = false;
+		pWlSeat->pCurrentCursorSurface = nullptr;
+		pWlSeat->bMouseEntered = false;
 	}
-	void CWaylandInputThread::Wayland_Pointer_Motion( wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
+	void CWaylandInputThread::Wayland_Pointer_Motion( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uTime, wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
 	{
 		// Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-		if ( !m_bMouseEntered )
+		if ( !pWlSeat->bMouseEntered )
 			return;
 
-		CWaylandPlane *pPlane = (CWaylandPlane *)wl_surface_get_user_data( m_pCurrentCursorSurface );
+		CWaylandPlane *pPlane = (CWaylandPlane *)wl_surface_get_user_data( pWlSeat->pCurrentCursorSurface );
 
 		if ( !pPlane )
 			return;
 
-        if ( m_pRelativePointer.load() != nullptr )
+        if ( pWlSeat->pRelativePointer.load() != nullptr )
             return;
 
-        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
+        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !AnyKeyboardEntered() )
         {
             // Don't do any motion/movement stuff if we don't have kb focus
-            m_ofPendingCursorX = fSurfaceX;
-            m_ofPendingCursorY = fSurfaceY;
+            pWlSeat->ofPendingCursorX = fSurfaceX;
+            pWlSeat->ofPendingCursorY = fSurfaceY;
             return;
         }
 
@@ -3249,70 +3744,70 @@ namespace gamescope
         wlserver_touchframe();
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Pointer_Button( wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState )
+    void CWaylandInputThread::Wayland_Pointer_Button( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState )
     {
         // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
+        if ( !pWlSeat->bMouseEntered )
             return;
         // Don't do any motion/movement stuff if we don't have kb focus
-        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
+        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !AnyKeyboardEntered() )
             return;
 
         wlserver_lock();
         wlserver_mousebutton( uButton, uState == WL_POINTER_BUTTON_STATE_PRESSED, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Pointer_Axis( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue )
+    void CWaylandInputThread::Wayland_Pointer_Axis( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis, wl_fixed_t fValue )
     {
         // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
+        if ( !pWlSeat->bMouseEntered )
             return;
     }
-    void CWaylandInputThread::Wayland_Pointer_Axis_Source( wl_pointer *pPointer, uint32_t uAxisSource )
+    void CWaylandInputThread::Wayland_Pointer_Axis_Source( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uAxisSource )
     {
         // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
+        if ( !pWlSeat->bMouseEntered )
             return;
 
-        m_uAxisSource = uAxisSource;
+        pWlSeat->uAxisSource = uAxisSource;
     }
-    void CWaylandInputThread::Wayland_Pointer_Axis_Stop( wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis )
+    void CWaylandInputThread::Wayland_Pointer_Axis_Stop( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uTime, uint32_t uAxis )
     {
         // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
+        if ( !pWlSeat->bMouseEntered )
             return;
     }
-    void CWaylandInputThread::Wayland_Pointer_Axis_Discrete( wl_pointer *pPointer, uint32_t uAxis, int32_t nDiscrete )
+    void CWaylandInputThread::Wayland_Pointer_Axis_Discrete( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uAxis, int32_t nDiscrete )
     {
         // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
+        if ( !pWlSeat->bMouseEntered )
             return;
     }
-    void CWaylandInputThread::Wayland_Pointer_Axis_Value120( wl_pointer *pPointer, uint32_t uAxis, int32_t nValue120 )
+    void CWaylandInputThread::Wayland_Pointer_Axis_Value120( WaylandInputSeat *pWlSeat, wl_pointer *pPointer, uint32_t uAxis, int32_t nValue120 )
     {
         // Ignore any pointer events for which the `enter` event surface didn't pass `IsGamescopeToplevel` (libdecor frame)
-        if ( !m_bMouseEntered )
+        if ( !pWlSeat->bMouseEntered )
             return;
-        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
+        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !AnyKeyboardEntered() )
             return;
 
         assert( uAxis == WL_POINTER_AXIS_VERTICAL_SCROLL || uAxis == WL_POINTER_AXIS_HORIZONTAL_SCROLL );
 
         // Vertical is first in the wl_pointer_axis enum, flip y,x -> x,y
-        m_flScrollAccum[ !uAxis ] += nValue120 / 120.0;
+        pWlSeat->flScrollAccum[ !uAxis ] += nValue120 / 120.0;
     }
-    void CWaylandInputThread::Wayland_Pointer_Frame( wl_pointer *pPointer )
+    void CWaylandInputThread::Wayland_Pointer_Frame( WaylandInputSeat *pWlSeat, wl_pointer *pPointer )
     {
-        defer( m_uAxisSource = WL_POINTER_AXIS_SOURCE_WHEEL );
-        double flX = m_flScrollAccum[0];
-        double flY = m_flScrollAccum[1];
-        m_flScrollAccum[0] = 0.0;
-        m_flScrollAccum[1] = 0.0;
+        defer( pWlSeat->uAxisSource = WL_POINTER_AXIS_SOURCE_WHEEL );
+        double flX = pWlSeat->flScrollAccum[0];
+        double flY = pWlSeat->flScrollAccum[1];
+        pWlSeat->flScrollAccum[0] = 0.0;
+        pWlSeat->flScrollAccum[1] = 0.0;
 
-        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !m_bKeyboardEntered )
+        if ( !cv_wayland_mouse_warp_without_keyboard_focus && !AnyKeyboardEntered() )
             return;
 
-        if ( m_uAxisSource != WL_POINTER_AXIS_SOURCE_WHEEL )
+        if ( pWlSeat->uAxisSource != WL_POINTER_AXIS_SOURCE_WHEEL )
             return;
 
         if ( flX == 0.0 && flY == 0.0 )
@@ -3325,7 +3820,7 @@ namespace gamescope
 
     // Keyboard
 
-    void CWaylandInputThread::Wayland_Keyboard_Keymap( wl_keyboard *pKeyboard, uint32_t uFormat, int32_t nFd, uint32_t uSize )
+    void CWaylandInputThread::Wayland_Keyboard_Keymap( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uFormat, int32_t nFd, uint32_t uSize )
     {
         // We are not doing much with the keymap, we pass keycodes thru.
         // Ideally we'd use this to influence our keymap to clients, eg. x server.
@@ -3349,70 +3844,86 @@ namespace gamescope
             return;
         }
 
-        xkb_keymap_unref( m_pXkbKeymap );
-        m_pXkbKeymap = pKeymap;
+        xkb_keymap_unref( pWlSeat->pXkbKeymap );
+        pWlSeat->pXkbKeymap = pKeymap;
 
         for ( uint32_t i = 0; i < GAMESCOPE_WAYLAND_MOD_COUNT; i++ )
-            m_uModMask[ i ] = 1u << xkb_keymap_mod_get_index( m_pXkbKeymap, WaylandModifierToXkbModifierName( ( WaylandModifierIndex ) i ) );
+            pWlSeat->uModMask[ i ] = 1u << xkb_keymap_mod_get_index( pWlSeat->pXkbKeymap, WaylandModifierToXkbModifierName( ( WaylandModifierIndex ) i ) );
     }
-    void CWaylandInputThread::Wayland_Keyboard_Enter( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys )
+    void CWaylandInputThread::Wayland_Keyboard_Enter( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface, wl_array *pKeys )
     {
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-        m_bKeyboardEntered = true;
-        if ( !m_uScancodesHeld.empty() )
-            ReleaseHeldKeys();
+        pWlSeat->bKeyboardEntered = true;
+        if ( !pWlSeat->uScancodesHeld.empty() )
+            ReleaseHeldKeys( pWlSeat );
 
-        if ( m_ofPendingCursorX )
+        // Gaining keyboard focus on *any* seat unblocks the deferred motion of every seat,
+        // since the gate is the aggregate "do we have keyboard focus". No lock: we are on
+        // the input thread, which is the only thread that mutates m_Seats.
+        for ( auto &pOtherPtr : m_Seats )
         {
-            assert( m_ofPendingCursorY.has_value() );
+            WaylandInputSeat *pOther = pOtherPtr.get();
 
-            Wayland_Pointer_Motion( m_pPointer, 0, *m_ofPendingCursorX, *m_ofPendingCursorY );
-            m_ofPendingCursorX = std::nullopt;
-            m_ofPendingCursorY = std::nullopt;
+            if ( !pOther->ofPendingCursorX )
+                continue;
+
+            assert( pOther->ofPendingCursorY.has_value() );
+
+            wl_fixed_t fPendingX = *pOther->ofPendingCursorX;
+            wl_fixed_t fPendingY = *pOther->ofPendingCursorY;
+            pOther->ofPendingCursorX = std::nullopt;
+            pOther->ofPendingCursorY = std::nullopt;
+
+            Wayland_Pointer_Motion( pOther, pOther->pPointer, 0, fPendingX, fPendingY );
         }
     }
-    void CWaylandInputThread::Wayland_Keyboard_Leave( wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
+    void CWaylandInputThread::Wayland_Keyboard_Leave( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, wl_surface *pSurface )
     {
 		if ( !IsGamescopeToplevel( pSurface ) )
 			return;
 
-        m_bKeyboardEntered = false;
-        ReleaseHeldKeys();
+        pWlSeat->bKeyboardEntered = false;
+        ReleaseHeldKeys( pWlSeat );
     }
-    void CWaylandInputThread::Wayland_Keyboard_Key( wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uTime, uint32_t uKey, uint32_t uState )
+    void CWaylandInputThread::Wayland_Keyboard_Key( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uTime, uint32_t uKey, uint32_t uState )
     {
-        if ( !m_bKeyboardEntered )
+        if ( !pWlSeat->bKeyboardEntered )
             return;
 
         const bool bPressed = uState == WL_KEYBOARD_KEY_STATE_PRESSED;
-        if ( m_uScancodesHeld.contains( uKey ) == bPressed )
+        if ( pWlSeat->uScancodesHeld.contains( uKey ) == bPressed )
             return;
 
-        HandleKey( uKey, bPressed );
+        HandleKey( pWlSeat, uKey, bPressed );
     }
-    void CWaylandInputThread::Wayland_Keyboard_Modifiers( wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uModsDepressed, uint32_t uModsLatched, uint32_t uModsLocked, uint32_t uGroup )
+    void CWaylandInputThread::Wayland_Keyboard_Modifiers( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, uint32_t uSerial, uint32_t uModsDepressed, uint32_t uModsLatched, uint32_t uModsLocked, uint32_t uGroup )
     {
-        m_uKeyModifiers = uModsDepressed | uModsLatched | uModsLocked;
+        pWlSeat->uKeyModifiers = uModsDepressed | uModsLatched | uModsLocked;
+        pWlSeat->uModsDepressed = uModsDepressed;
+        pWlSeat->uModsLatched = uModsLatched;
+        pWlSeat->uModsLocked = uModsLocked;
 
-        if ( !m_bKeyboardEntered )
+        if ( !pWlSeat->bKeyboardEntered )
             return;
+
+        m_uKeyGroup = uGroup;
 
         wlserver_lock();
-        wlserver_keyboard_modifiers( uModsDepressed & 0xff, uModsLatched & 0xff, uModsLocked & 0xff, uGroup );
+        ForwardModifiers();
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Keyboard_RepeatInfo( wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay )
+    void CWaylandInputThread::Wayland_Keyboard_RepeatInfo( WaylandInputSeat *pWlSeat, wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay )
     {
     }
 
     // Relative Pointer
 
-    void CWaylandInputThread::Wayland_RelativePointer_RelativeMotion( zwp_relative_pointer_v1 *pRelativePointer, uint32_t uTimeHi, uint32_t uTimeLo, wl_fixed_t fDx, wl_fixed_t fDy, wl_fixed_t fDxUnaccel, wl_fixed_t fDyUnaccel )
+    void CWaylandInputThread::Wayland_RelativePointer_RelativeMotion( WaylandInputSeat *pWlSeat, zwp_relative_pointer_v1 *pRelativePointer, uint32_t uTimeHi, uint32_t uTimeLo, wl_fixed_t fDx, wl_fixed_t fDy, wl_fixed_t fDxUnaccel, wl_fixed_t fDyUnaccel )
     {
 		// Don't do any motion/movement stuff if we don't have kb focus
-		if ( !m_pBackend->m_bPointerLocked || ( !cv_wayland_mouse_relmotion_without_keyboard_focus && !m_bKeyboardEntered ) )
+		if ( !m_pBackend->m_bPointerLocked || ( !cv_wayland_mouse_relmotion_without_keyboard_focus && !AnyKeyboardEntered() ) )
 			return;
 
         wlserver_lock();
@@ -3429,7 +3940,33 @@ namespace gamescope
         return { flX, flY };
     }
 
-    void CWaylandInputThread::Wayland_Touch_Down( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
+    // Input thread only. Keeps the host's id unless another seat's touch already uses it.
+    int32_t CWaylandInputThread::AllocateTouchId( int32_t nPreferredId ) const
+    {
+        auto IsUsed = [ this ]( int32_t nId )
+        {
+            for ( const auto &pWlSeat : m_Seats )
+            {
+                for ( const auto &[ nHostId, touchPoint ] : pWlSeat->TouchPoints )
+                {
+                    if ( touchPoint.nInternalId == nId )
+                        return true;
+                }
+            }
+
+            return false;
+        };
+
+        if ( !IsUsed( nPreferredId ) )
+            return nPreferredId;
+
+        int32_t nId = 0;
+        while ( IsUsed( nId ) )
+            nId++;
+        return nId;
+    }
+
+    void CWaylandInputThread::Wayland_Touch_Down( WaylandInputSeat *pWlSeat, wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
     {
         if ( !IsGamescopeToplevel( pSurface ) )
             return;
@@ -3442,50 +3979,58 @@ namespace gamescope
         if ( !oState )
             return;
 
-        m_TouchPlaneStates[ nId ] = *oState;
+        // A repeated down for the same touch keeps its id.
+        auto iter = pWlSeat->TouchPoints.find( nId );
+        const int32_t nInternalId = iter != pWlSeat->TouchPoints.end() ? iter->second.nInternalId : AllocateTouchId( nId );
+
+        pWlSeat->TouchPoints[ nId ] = WaylandTouchPoint{ .nInternalId = nInternalId, .planeState = *oState };
         glm::dvec2 vecPos = TouchToOutput( *oState, fX, fY );
 
         wlserver_lock();
-        wlserver_touchdown( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp );
+        wlserver_touchdown( vecPos.x, vecPos.y, nInternalId, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
+    void CWaylandInputThread::Wayland_Touch_Up( WaylandInputSeat *pWlSeat, wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
     {
         // wlserver_touchup releases every emulated button, so only lift touches we put down.
-        if ( !m_TouchPlaneStates.erase( nId ) )
+        auto iter = pWlSeat->TouchPoints.find( nId );
+        if ( iter == pWlSeat->TouchPoints.end() )
             return;
 
+        const int32_t nInternalId = iter->second.nInternalId;
+        pWlSeat->TouchPoints.erase( iter );
+
         wlserver_lock();
-        wlserver_touchup( nId, ++m_uFakeTimestamp );
+        wlserver_touchup( nInternalId, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
+    void CWaylandInputThread::Wayland_Touch_Motion( WaylandInputSeat *pWlSeat, wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
     {
-        auto iter = m_TouchPlaneStates.find( nId );
-        if ( iter == m_TouchPlaneStates.end() )
+        auto iter = pWlSeat->TouchPoints.find( nId );
+        if ( iter == pWlSeat->TouchPoints.end() )
             return;
 
-        glm::dvec2 vecPos = TouchToOutput( iter->second, fX, fY );
+        glm::dvec2 vecPos = TouchToOutput( iter->second.planeState, fX, fY );
 
         wlserver_lock();
-        wlserver_touchmotion( vecPos.x, vecPos.y, nId, ++m_uFakeTimestamp );
+        wlserver_touchmotion( vecPos.x, vecPos.y, iter->second.nInternalId, ++m_uFakeTimestamp );
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Touch_Frame( wl_touch *pTouch )
+    void CWaylandInputThread::Wayland_Touch_Frame( WaylandInputSeat *pWlSeat, wl_touch *pTouch )
     {
         wlserver_lock();
         wlserver_touchframe();
         wlserver_unlock();
     }
-    void CWaylandInputThread::Wayland_Touch_Cancel( wl_touch *pTouch )
+    void CWaylandInputThread::Wayland_Touch_Cancel( WaylandInputSeat *pWlSeat, wl_touch *pTouch )
     {
         wlserver_lock();
-        for ( auto &[ nId, state ] : m_TouchPlaneStates )
-            wlserver_touchup( nId, ++m_uFakeTimestamp );
+        for ( auto &[ nId, touchPoint ] : pWlSeat->TouchPoints )
+            wlserver_touchup( touchPoint.nInternalId, ++m_uFakeTimestamp );
         wlserver_touchframe();
         wlserver_unlock();
 
-        m_TouchPlaneStates.clear();
+        pWlSeat->TouchPoints.clear();
     }
 
     /////////////////////////
